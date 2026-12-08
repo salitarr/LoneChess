@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useCallback, useMemo } from "react";
-import { Chess, type Square } from "chess.js";
+import { Chess, type Square, type PieceSymbol, type Color } from "chess.js";
 import { Chessground } from "chessground";
 import type { Api } from "chessground/api";
 import type { Key } from "chessground/types";
@@ -7,12 +7,44 @@ import type { Key } from "chessground/types";
 import "chessground/assets/chessground.base.css";
 import "chessground/assets/chessground.brown.css";
 import "chessground/assets/chessground.cburnett.css";
+import "./App.css";
+
+interface GhostTrail {
+  id: number;
+  xPercent: number;
+  yPercent: number;
+  pieceClass: string;
+  delayMs: number;
+}
+
+function squareToPercent(sq: string, orientation: "white" | "black") {
+  const file = sq.charCodeAt(0) - 97; // 0..7
+  const rank = parseInt(sq[1], 10) - 1; // 0..7
+  const col = orientation === "white" ? file : 7 - file;
+  const row = orientation === "white" ? 7 - rank : rank;
+  return { x: col * 12.5, y: row * 12.5 };
+}
+
+function getPieceClass(color: Color, type: PieceSymbol) {
+  const colorName = color === "w" ? "white" : "black";
+  const typeMap: Record<PieceSymbol, string> = {
+    p: "pawn",
+    n: "knight",
+    b: "bishop",
+    r: "rook",
+    q: "queen",
+    k: "king",
+  };
+  return `${typeMap[type]} ${colorName}`;
+}
 
 export default function App() {
   const [game, setGame] = useState(() => new Chess());
   const [boardOrientation, setBoardOrientation] = useState<"white" | "black">("white");
   const [pendingPromotion, setPendingPromotion] = useState<{ orig: string; dest: string } | null>(null);
-  
+  const [motionTrails, setMotionTrails] = useState(true);
+  const [ghosts, setGhosts] = useState<GhostTrail[]>([]);
+
   // History navigation step (0 = starting position, N = latest position)
   const [step, setStep] = useState(0);
 
@@ -20,24 +52,21 @@ export default function App() {
   const groundRef = useRef<Api | null>(null);
   const historyEndRef = useRef<HTMLDivElement>(null);
   const isLocalMoveRef = useRef(false);
+  const ghostIdRef = useRef(0);
 
-  // Get full verbose history from the master game
   const fullHistoryVerbose = useMemo(() => game.history({ verbose: true }), [game]);
   const rawHistory = useMemo(() => game.history(), [game]);
 
-  // Whenever master game changes, sync step to the latest move
   useEffect(() => {
     setStep(rawHistory.length);
   }, [rawHistory.length]);
 
-  // Auto-scroll move history to bottom when at the live position
   useEffect(() => {
     if (step === rawHistory.length) {
       historyEndRef.current?.scrollIntoView({ behavior: "smooth" });
     }
   }, [step, rawHistory.length]);
 
-  // Compute the board position safely based on the current navigation step
   const displayGame = useMemo(() => {
     const g = new Chess();
     const limit = Math.min(step, fullHistoryVerbose.length);
@@ -49,7 +78,32 @@ export default function App() {
     return g;
   }, [fullHistoryVerbose, step]);
 
-  // Generate dests map efficiently from displayGame
+  // Spawn lightweight ghost trail between two squares
+  const triggerTrail = useCallback(
+    (orig: string, dest: string, color: Color, type: PieceSymbol) => {
+      if (!motionTrails) return;
+      const start = squareToPercent(orig, boardOrientation);
+      const end = squareToPercent(dest, boardOrientation);
+      const pieceClass = getPieceClass(color, type);
+
+      const trailOffsets = [0.25, 0.55, 0.8];
+      const newGhosts: GhostTrail[] = trailOffsets.map((t, idx) => ({
+        id: ++ghostIdRef.current,
+        xPercent: start.x + (end.x - start.x) * t,
+        yPercent: start.y + (end.y - start.y) * t,
+        pieceClass,
+        delayMs: idx * 22,
+      }));
+
+      setGhosts((prev) => [...prev, ...newGhosts]);
+      setTimeout(() => {
+        const ids = new Set(newGhosts.map((g) => g.id));
+        setGhosts((prev) => prev.filter((g) => !ids.has(g.id)));
+      }, 420);
+    },
+    [motionTrails, boardOrientation]
+  );
+
   const toDests = useCallback((chess: Chess) => {
     const dests = new Map<Key, Key[]>();
     const moves = chess.moves({ verbose: true });
@@ -68,7 +122,6 @@ export default function App() {
     return chess.turn() === "w" ? "white" : "black";
   }, []);
 
-  // Handle a move made on Chessground (only allowed when viewing the live position)
   const onMove = useCallback(
     (orig: string, dest: string) => {
       if (step < rawHistory.length) return;
@@ -85,12 +138,9 @@ export default function App() {
       const gameCopy = new Chess();
       rawHistory.forEach((m) => gameCopy.move(m));
       try {
-        const move = gameCopy.move({
-          from: orig,
-          to: dest,
-        });
-
+        const move = gameCopy.move({ from: orig, to: dest });
         if (move) {
+          triggerTrail(orig, dest, move.color, move.piece);
           isLocalMoveRef.current = true;
           setGame(gameCopy);
         }
@@ -98,10 +148,9 @@ export default function App() {
         // Illegal move
       }
     },
-    [displayGame, rawHistory, step]
+    [displayGame, rawHistory, step, triggerTrail]
   );
 
-  // Complete promotion
   const handlePromotion = useCallback(
     (promotionPiece: "q" | "r" | "b" | "n") => {
       if (!pendingPromotion) return;
@@ -116,6 +165,7 @@ export default function App() {
         });
 
         if (move) {
+          triggerTrail(pendingPromotion.orig, pendingPromotion.dest, move.color, promotionPiece);
           isLocalMoveRef.current = true;
           setGame(gameCopy);
         }
@@ -124,7 +174,7 @@ export default function App() {
       }
       setPendingPromotion(null);
     },
-    [pendingPromotion, rawHistory]
+    [pendingPromotion, rawHistory, triggerTrail]
   );
 
   const onMoveRef = useRef(onMove);
@@ -132,7 +182,6 @@ export default function App() {
     onMoveRef.current = onMove;
   }, [onMove]);
 
-  // Initialize Chessground once on mount
   useEffect(() => {
     if (!boardRef.current) return;
 
@@ -150,7 +199,7 @@ export default function App() {
       },
       animation: {
         enabled: true,
-        duration: 200,
+        duration: 220,
       },
     });
 
@@ -161,7 +210,6 @@ export default function App() {
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Update Chessground whenever displayGame state, orientation, or step changes
   useEffect(() => {
     if (!groundRef.current) return;
 
@@ -171,7 +219,10 @@ export default function App() {
     }
 
     const history = displayGame.history({ verbose: true });
-    const lastMove = history.length > 0 ? [history[history.length - 1].from as Key, history[history.length - 1].to as Key] as [Key, Key] : undefined;
+    const lastMove =
+      history.length > 0
+        ? ([history[history.length - 1].from as Key, history[history.length - 1].to as Key] as [Key, Key])
+        : undefined;
 
     const isLive = step === rawHistory.length;
 
@@ -180,19 +231,18 @@ export default function App() {
       orientation: boardOrientation,
       turnColor: toColor(displayGame),
       check: displayGame.inCheck(),
-      lastMove: lastMove,
+      lastMove,
       movable: {
         color: isLive ? toColor(displayGame) : undefined,
         dests: isLive ? toDests(displayGame) : new Map(),
       },
       animation: {
         enabled: true,
-        duration: 200,
+        duration: 220,
       },
     });
   }, [displayGame, boardOrientation, toColor, toDests, step, rawHistory.length]);
 
-  // Keyboard Arrow Navigation
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
       if (e.key === "ArrowLeft") {
@@ -223,9 +273,9 @@ export default function App() {
     isLocalMoveRef.current = true;
     setGame(new Chess());
     setPendingPromotion(null);
+    setGhosts([]);
   }
 
-  // Format history array into pairs of [whiteMove, blackMove]
   const movePairs: { white: string; black?: string }[] = [];
   for (let i = 0; i < rawHistory.length; i += 2) {
     movePairs.push({ white: rawHistory[i], black: rawHistory[i + 1] });
@@ -299,6 +349,30 @@ export default function App() {
         >
           <div ref={boardRef} style={{ width: "100%", height: "100%" }} />
 
+          {/* Ghost Motion Trail Overlay */}
+          <div
+            className="cg-wrap"
+            style={{
+              position: "absolute",
+              inset: 0,
+              pointerEvents: "none",
+              width: "100%",
+              height: "100%",
+            }}
+          >
+            {ghosts.map((g) => (
+              <div
+                key={g.id}
+                className={`ghost-piece ${g.pieceClass}`}
+                style={{
+                  left: `${g.xPercent}%`,
+                  top: `${g.yPercent}%`,
+                  animationDelay: `${g.delayMs}ms`,
+                }}
+              />
+            ))}
+          </div>
+
           {/* Promotion Dialog Modal Overlay */}
           {pendingPromotion && (
             <div
@@ -342,12 +416,28 @@ export default function App() {
             border: "1px solid #3a3835",
           }}
         >
-          <div style={{ padding: "12px 16px", borderBottom: "1px solid #3a3835", fontWeight: 700, color: "#fff", fontSize: "0.95rem" }}>
+          <div
+            style={{
+              padding: "12px 16px",
+              borderBottom: "1px solid #3a3835",
+              fontWeight: 700,
+              color: "#fff",
+              fontSize: "0.95rem",
+            }}
+          >
             Move History
           </div>
-          
-          {/* Moves List */}
-          <div style={{ flex: 1, overflowY: "auto", padding: "8px 12px", display: "flex", flexDirection: "column", gap: "4px" }}>
+
+          <div
+            style={{
+              flex: 1,
+              overflowY: "auto",
+              padding: "8px 12px",
+              display: "flex",
+              flexDirection: "column",
+              gap: "4px",
+            }}
+          >
             {movePairs.map((pair, index) => {
               const whiteMoveIndex = index * 2 + 1;
               const blackMoveIndex = index * 2 + 2;
@@ -391,7 +481,6 @@ export default function App() {
             <div ref={historyEndRef} />
           </div>
 
-          {/* On-screen Arrow Navigation Toolbar */}
           <div style={{ display: "flex", borderTop: "1px solid #3a3835", backgroundColor: "#1e1d1a" }}>
             <button onClick={() => setStep(0)} style={navBtnStyle} title="Start of Game">⏮</button>
             <button onClick={() => setStep((s) => Math.max(0, s - 1))} style={navBtnStyle} title="Previous Move">◀</button>
@@ -408,11 +497,22 @@ export default function App() {
           maxWidth: "92vw",
           display: "flex",
           gap: "10px",
+          flexWrap: "wrap",
         }}
       >
         <button onClick={undoMove} style={btnStyle}>↩ Undo</button>
         <button onClick={() => setBoardOrientation(boardOrientation === "white" ? "black" : "white")} style={btnStyle}>
           ⇅ Flip Board
+        </button>
+        <button
+          onClick={() => setMotionTrails((v) => !v)}
+          style={{
+            ...btnStyle,
+            borderColor: motionTrails ? "#629924" : "#3a3835",
+            color: motionTrails ? "#fff" : "#999",
+          }}
+        >
+          ✨ Trails: {motionTrails ? "ON" : "OFF"}
         </button>
         <button onClick={resetGame} style={btnStyle}>↻ Reset</button>
       </div>
@@ -422,6 +522,7 @@ export default function App() {
 
 const btnStyle: React.CSSProperties = {
   flex: 1,
+  minWidth: "120px",
   padding: "11px 16px",
   backgroundColor: "#262421",
   color: "#e0e0e0",
